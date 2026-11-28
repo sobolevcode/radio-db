@@ -1,0 +1,91 @@
+name: Update RadioHub DB
+
+on:
+  schedule:
+    - cron: '0 4 * * *' # каждый день в 04:00 UTC
+  workflow_dispatch:     # можно запускать вручную кнопкой
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and build db.json
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+
+          const API = "https://de1.api.radio-browser.info/json";
+          const HEADERS = { "User-Agent": "RadioHub-DB-Builder/1.0" };
+
+          async function getJson(url) {
+            const res = await fetch(url, { headers: HEADERS });
+            if (!res.ok) throw new Error(res.status + " " + url);
+            return res.json();
+          }
+
+          function slim(s) {
+            return {
+              stationuuid: s.stationuuid,
+              name: (s.name || "").trim(),
+              url_resolved: (s.url_resolved || s.url || "").trim(),
+              favicon: s.favicon || "",
+              codec: s.codec || "",
+              bitrate: Number(s.bitrate) || 0,
+              tags: s.tags || "",
+              countrycode: (s.countrycode || "").toUpperCase(),
+              country: s.country || "",
+              hls: Number(s.hls) || 0,
+              clickcount: Number(s.clickcount) || 0,
+              votes: Number(s.votes) || 0
+            };
+          }
+
+          (async () => {
+            // 1. Все живые станции РФ + топ СНГ + топ-2500 мира
+            const [ru, cisBy, cisKz, cisUa, world, countriesRaw] = await Promise.all([
+              getJson(`${API}/stations/search?countrycode=RU&hidebroken=true&order=clickcount&reverse=true&limit=2000`),
+              getJson(`${API}/stations/search?countrycode=BY&hidebroken=true&order=clickcount&reverse=true&limit=300`),
+              getJson(`${API}/stations/search?countrycode=KZ&hidebroken=true&order=clickcount&reverse=true&limit=300`),
+              getJson(`${API}/stations/search?countrycode=UA&hidebroken=true&order=clickcount&reverse=true&limit=400`),
+              getJson(`${API}/stations/search?hidebroken=true&order=clickcount&reverse=true&limit=2500`),
+              getJson(`${API}/countries`)
+            ]);
+
+            const seen = new Set();
+            const stations = [];
+            for (const list of [ru, cisBy, cisKz, cisUa, world]) {
+              for (const s of list) {
+                const u = (s.url_resolved || s.url || "").trim();
+                if (!u || seen.has(s.stationuuid)) continue;
+                seen.add(s.stationuuid);
+                stations.push(slim(s));
+              }
+            }
+
+            const countries = countriesRaw
+              .filter(c => c.iso_3166_1 && c.stationcount > 0)
+              .map(c => ({ code: c.iso_3166_1.toUpperCase(), name: c.name, count: c.stationcount }))
+              .sort((a, b) => b.count - a.count);
+
+            fs.mkdirSync("data", { recursive: true });
+            fs.writeFileSync(
+              path.join("data", "db.json"),
+              JSON.stringify({ updatedAt: new Date().toISOString(), stations, countries })
+            );
+            console.log("Saved stations:", stations.length, "countries:", countries.length);
+          })();
+          '
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/db.json
+          git diff --staged --quiet || git commit -m "chore: update radio db"
+          git push
