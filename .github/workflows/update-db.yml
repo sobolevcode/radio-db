@@ -3,7 +3,7 @@ name: Update RadioHub DB
 on:
   schedule:
     - cron: '0 4 * * *' # каждый день в 04:00 UTC
-  workflow_dispatch:     # можно запускать вручную кнопкой
+  workflow_dispatch:    # можно запускать вручную кнопкой
 
 permissions:
   contents: write
@@ -16,29 +16,75 @@ jobs:
 
       - name: Fetch and build db.json
         run: |
-          node -e '
+          node <<'EOF'
           const fs = require("fs");
           const path = require("path");
+          const dns = require("dns").promises;
 
-          const API = "https://de1.api.radio-browser.info/json";
+          const FALLBACK_MIRRORS = [
+            "https://de2.api.radio-browser.info/json",
+            "https://de1.api.radio-browser.info/json",
+            "https://fi1.api.radio-browser.info/json",
+            "https://all.api.radio-browser.info/json"
+          ];
           const HEADERS = { "User-Agent": "RadioHub-DB-Builder/1.0" };
+          const REQ_TIMEOUT_MS = 20000;
+          let preferredIdx = 0;
 
-          async function getJson(url) {
-            const res = await fetch(url, { headers: HEADERS });
-            if (!res.ok) throw new Error(res.status + " " + url);
-            return res.json();
+          async function getMirrors() {
+            try {
+              const records = await dns.resolveSrv("_api._tcp.radio-browser.info");
+              const live = records
+                .map(r => (r && r.name ? `https://${r.name.replace(/\.$/, "")}/json` : ""))
+                .filter(Boolean);
+              if (live.length > 0) {
+                return [...new Set([...live, ...FALLBACK_MIRRORS])];
+              }
+            } catch (e) {}
+            return FALLBACK_MIRRORS;
+          }
+
+          async function fetchWithTimeout(url, timeoutMs) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+              return await fetch(url, { headers: HEADERS, signal: controller.signal });
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          async function getJson(mirrors, endpoint, requireNonEmpty = false) {
+            let lastErr = null;
+            for (let attempt = 0; attempt < mirrors.length; attempt += 1) {
+              const idx = (preferredIdx + attempt) % mirrors.length;
+              const url = mirrors[idx] + endpoint;
+              try {
+                const res = await fetchWithTimeout(url, REQ_TIMEOUT_MS);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                if (!Array.isArray(data)) throw new Error("Expected JSON array");
+                if (requireNonEmpty && data.length === 0) throw new Error("Empty array");
+                preferredIdx = idx;
+                return data;
+              } catch (err) {
+                lastErr = err;
+                console.warn(`Mirror failed (${url}): ${err.message}`);
+              }
+            }
+            throw new Error(`All mirrors failed for ${endpoint}: ${lastErr ? lastErr.message : "unknown"}`);
           }
 
           function slim(s) {
             return {
               stationuuid: s.stationuuid,
-              name: (s.name || "").trim(),
-              url_resolved: (s.url_resolved || s.url || "").trim(),
+              name: String(s.name || "").trim(),
+              url_resolved: String(s.url_resolved || s.url || "").trim(),
               favicon: s.favicon || "",
               codec: s.codec || "",
               bitrate: Number(s.bitrate) || 0,
               tags: s.tags || "",
-              countrycode: (s.countrycode || "").toUpperCase(),
+              countrycode: String(s.countrycode || "").toUpperCase(),
               country: s.country || "",
               hls: Number(s.hls) || 0,
               clickcount: Number(s.clickcount) || 0,
@@ -47,30 +93,44 @@ jobs:
           }
 
           (async () => {
-            // 1. Все живые станции РФ + топ СНГ + топ-2500 мира
+            const MIRRORS = await getMirrors();
+
             const [ru, cisBy, cisKz, cisUa, world, countriesRaw] = await Promise.all([
-              getJson(`${API}/stations/search?countrycode=RU&hidebroken=true&order=clickcount&reverse=true&limit=2000`),
-              getJson(`${API}/stations/search?countrycode=BY&hidebroken=true&order=clickcount&reverse=true&limit=300`),
-              getJson(`${API}/stations/search?countrycode=KZ&hidebroken=true&order=clickcount&reverse=true&limit=300`),
-              getJson(`${API}/stations/search?countrycode=UA&hidebroken=true&order=clickcount&reverse=true&limit=400`),
-              getJson(`${API}/stations/search?hidebroken=true&order=clickcount&reverse=true&limit=2500`),
-              getJson(`${API}/countries`)
+              getJson(MIRRORS, "/stations/search?countrycode=RU&hidebroken=true&order=clickcount&reverse=true&limit=2000", true),
+              getJson(MIRRORS, "/stations/search?countrycode=BY&hidebroken=true&order=clickcount&reverse=true&limit=300"),
+              getJson(MIRRORS, "/stations/search?countrycode=KZ&hidebroken=true&order=clickcount&reverse=true&limit=300"),
+              getJson(MIRRORS, "/stations/search?countrycode=UA&hidebroken=true&order=clickcount&reverse=true&limit=400"),
+              getJson(MIRRORS, "/stations/search?hidebroken=true&order=clickcount&reverse=true&limit=2500", true),
+              getJson(MIRRORS, "/countries?hidebroken=true", true)
             ]);
 
-            const seen = new Set();
+            const seenUuid = new Set();
+            const seenUrl = new Set();
             const stations = [];
+
             for (const list of [ru, cisBy, cisKz, cisUa, world]) {
               for (const s of list) {
-                const u = (s.url_resolved || s.url || "").trim();
-                if (!u || seen.has(s.stationuuid)) continue;
-                seen.add(s.stationuuid);
+                if (!s || typeof s !== "object") continue;
+                const u = String(s.url_resolved || s.url || "").trim();
+                const uKey = u.toLowerCase();
+                if (!u || seenUuid.has(s.stationuuid) || seenUrl.has(uKey)) continue;
+                seenUuid.add(s.stationuuid);
+                seenUrl.add(uKey);
                 stations.push(slim(s));
               }
             }
 
+            if (stations.length < 500 || ru.length < 50) {
+              throw new Error(`Aborting: suspiciously few stations (total=${stations.length}, ru=${ru.length})`);
+            }
+
             const countries = countriesRaw
-              .filter(c => c.iso_3166_1 && c.stationcount > 0)
-              .map(c => ({ code: c.iso_3166_1.toUpperCase(), name: c.name, count: c.stationcount }))
+              .filter(c => c && c.iso_3166_1 && Number(c.stationcount) > 0)
+              .map(c => ({
+                code: String(c.iso_3166_1).trim().toUpperCase(),
+                name: c.name,
+                count: Number(c.stationcount)
+              }))
               .sort((a, b) => b.count - a.count);
 
             fs.mkdirSync("data", { recursive: true });
@@ -78,14 +138,19 @@ jobs:
               path.join("data", "db.json"),
               JSON.stringify({ updatedAt: new Date().toISOString(), stations, countries })
             );
-            console.log("Saved stations:", stations.length, "countries:", countries.length);
-          })();
-          '
+            console.log(`Saved stations: ${stations.length}, countries: ${countries.length}, mirror: ${MIRRORS[preferredIdx]}`);
+          })().catch(err => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
 
       - name: Commit and push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/db.json
-          git diff --staged --quiet || git commit -m "chore: update radio db"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update radio db"
+            git push
+          fi
