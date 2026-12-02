@@ -29,6 +29,8 @@ jobs:
           ];
           const HEADERS = { "User-Agent": "RadioHub-DB-Builder/1.0" };
           const REQ_TIMEOUT_MS = 20000;
+          const MAX_STATIONS = 4500;
+          const MAX_DB_BYTES = 1400 * 1024; // потолок ~1.4 МБ под localStorage webOS
           let preferredIdx = 0;
 
           async function getMirrors() {
@@ -80,12 +82,10 @@ jobs:
               stationuuid: s.stationuuid,
               name: String(s.name || "").trim(),
               url_resolved: String(s.url_resolved || s.url || "").trim(),
-              favicon: s.favicon || "",
               codec: s.codec || "",
               bitrate: Number(s.bitrate) || 0,
               tags: s.tags || "",
               countrycode: String(s.countrycode || "").toUpperCase(),
-              country: s.country || "",
               hls: Number(s.hls) || 0,
               clickcount: Number(s.clickcount) || 0,
               votes: Number(s.votes) || 0
@@ -110,6 +110,7 @@ jobs:
 
             for (const list of [ru, cisBy, cisKz, cisUa, world]) {
               for (const s of list) {
+                if (stations.length >= MAX_STATIONS) break;
                 if (!s || typeof s !== "object") continue;
                 const u = String(s.url_resolved || s.url || "").trim();
                 const uKey = u.toLowerCase();
@@ -118,6 +119,7 @@ jobs:
                 seenUrl.add(uKey);
                 stations.push(slim(s));
               }
+              if (stations.length >= MAX_STATIONS) break;
             }
 
             if (stations.length < 500 || ru.length < 50) {
@@ -133,12 +135,18 @@ jobs:
               }))
               .sort((a, b) => b.count - a.count);
 
+            const updatedAt = new Date().toISOString();
+            let json = JSON.stringify({ updatedAt, stations, countries });
+
+            while (Buffer.byteLength(json, "utf8") > MAX_DB_BYTES && stations.length > 500) {
+              stations.splice(stations.length - 100, 100);
+              json = JSON.stringify({ updatedAt, stations, countries });
+            }
+
+            const sizeKb = (Buffer.byteLength(json, "utf8") / 1024).toFixed(1);
             fs.mkdirSync("data", { recursive: true });
-            fs.writeFileSync(
-              path.join("data", "db.json"),
-              JSON.stringify({ updatedAt: new Date().toISOString(), stations, countries })
-            );
-            console.log(`Saved stations: ${stations.length}, countries: ${countries.length}, mirror: ${MIRRORS[preferredIdx]}`);
+            fs.writeFileSync(path.join("data", "db.json"), json);
+            console.log(`Saved stations: ${stations.length}, countries: ${countries.length}, size: ${sizeKb} KB, mirror: ${MIRRORS[preferredIdx]}`);
           })().catch(err => {
             console.error(err);
             process.exit(1);
