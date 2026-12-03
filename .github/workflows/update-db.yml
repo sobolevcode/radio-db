@@ -21,12 +21,16 @@ jobs:
           const path = require("path");
           const dns = require("dns").promises;
 
+          const BLOCKED_HOSTS = new Set([
+            "fi1.api.radio-browser.info",
+            "all.api.radio-browser.info"
+          ]);
+
           const FALLBACK_MIRRORS = [
             "https://de2.api.radio-browser.info/json",
-            "https://de1.api.radio-browser.info/json",
-            "https://fi1.api.radio-browser.info/json",
-            "https://all.api.radio-browser.info/json"
+            "https://de1.api.radio-browser.info/json"
           ];
+
           const HEADERS = { "User-Agent": "RadioHub-DB-Builder/1.0" };
           const REQ_TIMEOUT_MS = 20000;
           const MAX_STATIONS = 4500;
@@ -37,8 +41,9 @@ jobs:
             try {
               const records = await dns.resolveSrv("_api._tcp.radio-browser.info");
               const live = records
-                .map(r => (r && r.name ? `https://${r.name.replace(/\.$/, "")}/json` : ""))
-                .filter(Boolean);
+                .map(r => (r && r.name ? r.name.replace(/\.$/, "").toLowerCase() : ""))
+                .filter(host => host && !BLOCKED_HOSTS.has(host))
+                .map(host => `https://${host}/json`);
               if (live.length > 0) {
                 return [...new Set([...live, ...FALLBACK_MIRRORS])];
               }
